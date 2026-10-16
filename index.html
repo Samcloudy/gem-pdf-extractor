@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>GeM PDF → Excel Extractor v35</title>
+<title>GeM PDF → Excel Extractor v40</title>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
 <style>
@@ -32,13 +32,15 @@
   .badge-miss { background: #f8d7da; color: #c00; }
   .badge-dup { background: #fff3cd; color: #8a6300; }
   .badge-na { background: #e2e3e5; color: #41464b; }
+  .badge-spec-ok { background: #cfe2ff; color: #084298; }
+  .badge-spec-miss { background: #fff3cd; color: #8a6300; }
   .queue { max-height: 180px; overflow: auto; font-size: 12px; border: 1px solid #eee; padding: 6px; border-radius: 4px; background: #fff; }
   input[type="text"] { padding: 6px; border: 1px solid #ccc; border-radius: 4px; width: 100%; font-size: 13px; }
   input[type="file"] { font-size: 13px; max-width: 100%; }
   .review-card { border: 1px solid #ccc; border-radius: 6px; padding: 10px; margin-bottom: 10px; background: #fff; }
   .review-card.dup { border-color: #fd7e14; background: #fff8f0; }
   .review-card h4 { margin: 0 0 8px 0; font-size: 14px; display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
-  .grid { display: grid; grid-template-columns: 180px 1fr auto; gap: 4px 8px; font-size: 12px; align-items: center; }
+  .grid { display: grid; grid-template-columns: 220px 1fr auto; gap: 4px 8px; font-size: 12px; align-items: center; }
   .grid label { font-weight: 600; color: #333; }
   .grid label.field-warn { color: #842029; text-decoration: underline wavy #dc3545; text-underline-offset: 3px; }
   .table-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; }
@@ -83,6 +85,8 @@
   .resume-banner.visible { display: block; }
   .resume-banner button { margin-left: 8px; }
 
+  .section-sep { border-top: 2px dashed #0b6efd; margin: 12px 0 6px; padding-top: 8px; font-size: 11px; color: #0b6efd; font-weight: 700; text-transform: uppercase; letter-spacing: 1px; }
+
   @media (max-width: 700px) {
     body { padding: 0 8px; }
     h1 { font-size: 17px; }
@@ -98,9 +102,9 @@
 </head>
 <body>
 
-<div class="banner">✅ v35 LOADED — NA / N/A / "-" now preserved in GSTIN &amp; contact fields (avoids "not extracted" misconception)</div>
+<div class="banner">✅ v40 LOADED — same as v39 + wider hash window + spec-presence validation + spec count badge</div>
 
-<h1>GeM PDF → Excel Extractor <span class="tag">v35</span></h1>
+<h1>GeM PDF → Excel Extractor <span class="tag">v40</span></h1>
 <div class="sub">Extract GeM contract PDFs → append to master Excel · IndexedDB queue · resumable · skips duplicates · learns seller layouts</div>
 
 <div class="err" id="errBox"></div>
@@ -215,8 +219,33 @@ var HEADERS = [
   "Ordered Quantity",
   "Unit Price",
   "Price (Inclusive of All Duties & Taxes) – INR",
-  "One actual sample PDF"
+  "Procurement Mode",
+  "One actual sample PDF",
+  "Product Type",
+  "Material Type",
+  "Printing Compatibility",
+  "Adhesive Type",
+  "Surface Finish",
+  "Label Format",
+  "Die-Cut Type",
+  "GSM of the Label sticker",
+  "Size of a single Label Sticker (Width x Height)",
+  "Number of Label Stickers in a Packet"
 ];
+
+var PRODUCT_SPEC_FIELDS = [
+  "Product Type",
+  "Material Type",
+  "Printing Compatibility",
+  "Adhesive Type",
+  "Surface Finish",
+  "Label Format",
+  "Die-Cut Type",
+  "GSM of the Label sticker",
+  "Size of a single Label Sticker (Width x Height)",
+  "Number of Label Stickers in a Packet"
+];
+
 var LS_LEARNED = "gem_learned_patterns_v25";
 var DB_NAME = "gem_extractor_v33";
 var DB_VERSION = 1;
@@ -224,7 +253,6 @@ var STORE_QUEUE = "queue";
 var STORE_ROWS  = "rows";
 var REVIEW_PAGE_SIZE = 20;
 
-/* ★ v35: canonical sentinel value to represent "explicitly not applicable" */
 var NA_SENTINEL = "NA";
 
 var logEl = document.getElementById('log');
@@ -634,15 +662,12 @@ function readInlineValue(block, labelRegex, options){
   return stripHindi(value);
 }
 
-/* ★ v35: detect if a value is an "NA-style" sentinel
-   Accepts: NA, N/A, n/a, -, –, —, ~, nil, none, not applicable
-   Returns the canonical sentinel ("NA") or "" if not a sentinel. */
 function detectNaSentinel(rawValue){
   if(rawValue === null || rawValue === undefined) return "";
   var t = (rawValue + "").trim();
   if(!t) return "";
   if(t === "-" || t === "–" || t === "—" || t === "~") return NA_SENTINEL;
-  if(/^n\.?\s*\/?\s*a\.?$/i.test(t)) return NA_SENTINEL;  // NA, N/A, N.A.
+  if(/^n\.?\s*\/?\s*a\.?$/i.test(t)) return NA_SENTINEL;
   if(/^nil$/i.test(t)) return NA_SENTINEL;
   if(/^none$/i.test(t)) return NA_SENTINEL;
   if(/^not\s+applicable$/i.test(t)) return NA_SENTINEL;
@@ -730,20 +755,10 @@ function trimAddressJunk(s){
 }
 
 /* ============================================================================
-   GSTIN — v35 with NA sentinel detection
+   GSTIN
    ============================================================================ */
 var GSTIN_PATTERN = /[0-9]{2}[A-Z][A-Z0-9]{12}/;
 
-function isBlankish(s){
-  var t = ((s||"") + "").trim();
-  if(!t) return true;
-  if(t === "-" || t === "–" || t === "—" || t === "~") return true;
-  if(/^n\/?a$/i.test(t)) return true;
-  return false;
-}
-
-/* ★ v35: scan function now ALSO records a sentinel when no valid GSTIN
-   but the field explicitly shows NA/N/A/- */
 function scanAllGstinLabels(text){
   var results = [];
   var re = /GSTIN\s*:?/gi;
@@ -755,7 +770,6 @@ function scanAllGstinLabels(text){
     var candidates = [lines[0] || ""];
     for(var i=1;i<Math.min(lines.length, 3);i++) candidates.push(lines[i]);
 
-    // First try to find a valid 15-char GSTIN
     var value = "";
     var rawFirstCandidate = (candidates[0] || "").trim();
     for(var ci=0; ci<candidates.length; ci++){
@@ -763,12 +777,9 @@ function scanAllGstinLabels(text){
       if(g){ value = g[0].toUpperCase(); break; }
     }
 
-    // If no valid GSTIN, check for a NA sentinel in the first candidate
     var naMarker = "";
     if(!value){
-      // strip label prefix, then check
       var cleaned = stripHindi(rawFirstCandidate).replace(/^[:\-–—~\s]+/, "").trim();
-      // Take only the first "word" of the candidate to avoid false positives
       var firstWord = cleaned.split(/[\s,;|]+/)[0] || "";
       naMarker = detectNaSentinel(firstWord);
     }
@@ -787,7 +798,7 @@ function scanAllGstinLabels(text){
 
     results.push({
       value: value,
-      naMarker: naMarker,     // "NA" if the field explicitly says NA/N/A/-
+      naMarker: naMarker,
       index: m.index,
       section: section
     });
@@ -795,12 +806,10 @@ function scanAllGstinLabels(text){
   return results;
 }
 
-/* ★ v35: resolveGstins now falls back to the NA sentinel instead of "" */
 function resolveGstins(labels){
   var sellerGstin = "";
   var buyerGstin = "";
 
-  // ---- Seller GSTIN ----
   for(var i=0;i<labels.length;i++){
     if(labels[i].section === "seller" && labels[i].value){
       sellerGstin = labels[i].value; break;
@@ -811,7 +820,6 @@ function resolveGstins(labels){
       if(labels[i].value){ sellerGstin = labels[i].value; break; }
     }
   }
-  // Fallback to sentinel if no real value
   if(!sellerGstin){
     for(var i=0;i<labels.length;i++){
       if(labels[i].section === "seller" && labels[i].naMarker){ sellerGstin = labels[i].naMarker; break; }
@@ -823,7 +831,6 @@ function resolveGstins(labels){
     }
   }
 
-  // ---- Buyer GSTIN ----
   for(var i=0;i<labels.length;i++){
     if(labels[i].section === "buyer" && labels[i].value){ buyerGstin = labels[i].value; break; }
   }
@@ -844,7 +851,6 @@ function resolveGstins(labels){
       }
     }
   }
-  // Fallback to sentinel — prefer buyer, then paying, then any non-seller
   if(!buyerGstin){
     for(var i=0;i<labels.length;i++){
       if(labels[i].section === "buyer" && labels[i].naMarker){ buyerGstin = labels[i].naMarker; break; }
@@ -885,6 +891,131 @@ function extractProductName(text){
 }
 
 /* ============================================================================
+   PROCUREMENT MODE
+   ============================================================================ */
+function extractProcurementMode(text){
+  var labelRe = /(?:खरीद\s*का\s*माध्यम\s*\|?\s*)?Procurement\s*Mode\s*:?\s*/i;
+  var m = text.match(labelRe);
+  if(!m) return "";
+
+  var start = m.index + m[0].length;
+  var tail = text.slice(start);
+
+  var lines = tail.split(/\r?\n/);
+  var parts = [];
+  for(var i = 0; i < lines.length && parts.length < 2; i++){
+    var l = stripHindi(lines[i]).replace(/\s+/g, " ").trim();
+    if(!l) continue;
+
+    if(/^(Organisation\s*Details|Type\s*:|Ministry\s*:|Department\s*:|Organisation\s*Name|Office\s*Zone|Buyer\s*Details|Seller\s*Details|Financial\s*Approval|Paying\s*Authority|Product\s*Details|Consignee\s*Detail|Terms\s*and\s*Conditions|ePBG)/i.test(l)){
+      break;
+    }
+
+    if(/^\d{1,2}-[A-Za-z]{3}-\d{4}$/.test(l)) break;
+    if(/^GEMC-\d+/i.test(l)) break;
+
+    parts.push(l);
+
+    if(/\)\s*$/.test(l)) break;
+  }
+
+  var value = parts.join(" ")
+    .replace(/[|#!]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  value = value.replace(/^(?:खरीद\s*का\s*माध्यम\s*\|?\s*)?Procurement\s*Mode\s*:?\s*/i, "").trim();
+
+  return value;
+}
+
+/* ============================================================================
+   PRODUCT SPECIFICATION
+   ============================================================================ */
+var PRODUCT_SPEC_LABELS = {
+  "Product Type": [ /Product\s*Type\s*[:\|]?\s*([^\n\r\|]+)/i ],
+  "Material Type": [ /Material\s*Type\s*[:\|]?\s*([^\n\r\|]+)/i ],
+  "Printing Compatibility": [ /Printing\s*Compatibility\s*[:\|]?\s*([^\n\r\|]+)/i ],
+  "Adhesive Type": [ /Adhesive\s*Type\s*[:\|]?\s*([^\n\r\|]+)/i ],
+  "Surface Finish": [ /Surface\s*Finish\s*[:\|]?\s*([^\n\r\|]+)/i ],
+  "Label Format": [ /Label\s*Format\s*[:\|]?\s*([^\n\r\|]+)/i ],
+  "Die-Cut Type": [ /Die[\s\-]*Cut\s*Type\s*[:\|]?\s*([^\n\r\|]+)/i ],
+  "GSM of the Label sticker": [
+    /GSM\s*of\s*the\s*Label\s*sticker\s*[:\|]?\s*([^\n\r\|]+)/i,
+    /GSM\s*of\s*the\s*Label\s*Sticker\s*[:\|]?\s*([^\n\r\|]+)/i
+  ],
+  "Size of a single Label Sticker (Width x Height)": [
+    /Size\s*of\s*a\s*single\s*Label\s*Sticker\s*\(?\s*Width\s*x\s*Height\s*\)?\s*[:\|]?\s*([^\n\r\|]+)/i,
+    /Size\s*of\s*a\s*single\s*Label\s*Sticker\s*[:\|]?\s*([^\n\r\|]+)/i
+  ],
+  "Number of Label Stickers in a Packet": [
+    /Number\s*of\s*Label\s*Stickers\s*in\s*a\s*Packet\s*[:\|]?\s*([^\n\r\|]+)/i
+  ]
+};
+
+var PRODUCT_SPEC_WRAPPED = [
+  { key: "Product Type",                              labelRe: /^Product\s*Type\s*$/i },
+  { key: "Material Type",                             labelRe: /^Material\s*Type\s*$/i },
+  { key: "Printing Compatibility",                    labelRe: /^Printing\s*Compatibility\s*$/i },
+  { key: "Adhesive Type",                             labelRe: /^Adhesive\s*Type\s*$/i },
+  { key: "Surface Finish",                            labelRe: /^Surface\s*Finish\s*$/i },
+  { key: "Label Format",                              labelRe: /^Label\s*Format\s*$/i },
+  { key: "Die-Cut Type",                              labelRe: /^Die[\s\-]*Cut\s*Type\s*$/i },
+  { key: "GSM of the Label sticker",                  labelRe: /^GSM\s*of\s*the\s*Label\s*sticker\s*$/i },
+  { key: "Size of a single Label Sticker (Width x Height)", labelRe: /^Size\s*of\s*a\s*single\s*Label\s*Sticker\s*\(?\s*Width\s*x\s*Height\s*\)?\s*$/i },
+  { key: "Number of Label Stickers in a Packet",      labelRe: /^Number\s*of\s*Label\s*Stickers\s*in\s*a\s*Packet\s*$/i }
+];
+
+function extractProductSpecs(text){
+  var out = {};
+  PRODUCT_SPEC_FIELDS.forEach(function(k){ out[k] = ""; });
+
+  PRODUCT_SPEC_FIELDS.forEach(function(col){
+    if(out[col]) return;
+    var patterns = PRODUCT_SPEC_LABELS[col] || [];
+    for(var p = 0; p < patterns.length; p++){
+      var m = text.match(patterns[p]);
+      if(m && m[1]){
+        var v = stripHindi(m[1]).replace(/\s+/g, " ").trim();
+        v = v.replace(/[|#!]+/g, " ").replace(/\s+/g, " ").trim();
+        if(v && !/^(Product\s*Type|Material\s*Type|Printing\s*Compatibility|Adhesive\s*Type|Surface\s*Finish|Label\s*Format|Die-?Cut\s*Type|GSM\s*of\s*the\s*Label|Size\s*of\s*a\s*single|Number\s*of\s*Label)/i.test(v)){
+          out[col] = v;
+          break;
+        }
+      }
+    }
+  });
+
+  var lines = text.split(/\r?\n/).map(function(l){
+    return stripHindi(l).replace(/\s+/g, " ").trim();
+  });
+  for(var i = 0; i < lines.length; i++){
+    var l = lines[i];
+    if(!l) continue;
+    for(var w = 0; w < PRODUCT_SPEC_WRAPPED.length; w++){
+      var spec = PRODUCT_SPEC_WRAPPED[w];
+      if(out[spec.key]) continue;
+      if(spec.labelRe.test(l)){
+        for(var j = i + 1; j < Math.min(lines.length, i + 4); j++){
+          var v2 = lines[j];
+          if(!v2) continue;
+          var isAnotherLabel = PRODUCT_SPEC_WRAPPED.some(function(s2){ return s2.labelRe.test(v2); });
+          if(isAnotherLabel) break;
+          var cleaned = v2.replace(/[|#!]+/g, " ").replace(/\s+/g, " ").trim();
+          if(cleaned){
+            out[spec.key] = cleaned;
+            break;
+          }
+        }
+        break;
+      }
+    }
+  }
+
+  return out;
+}
+
+/* ============================================================================
    TABLE ROW
    ============================================================================ */
 function extractTableRow(text){
@@ -919,7 +1050,7 @@ function extractTableRow(text){
 }
 
 /* ============================================================================
-   VALIDATION — v35 aware of NA sentinel
+   VALIDATION
    ============================================================================ */
 var CRITICAL_FIELDS = [
   "Generated Date", "Buyer GSTIN", "Seller GSTIN",
@@ -928,26 +1059,13 @@ var CRITICAL_FIELDS = [
   "Price (Inclusive of All Duties & Taxes) – INR"
 ];
 
-function isValuePresent(v){
-  if(v === null || v === undefined) return false;
-  var t = (v + "").trim();
-  if(!t) return false;
-  if(t === "-" || t === "–" || t === "—" || t === "~") return false;
-  if(/^n\/?a$/i.test(t)) return false;
-  return false === true; // never reach here — replaced below
-}
-
-/* ★ v35: replaces the sentinel check above with a version that
-   treats the NA sentinel as a valid "explicitly blank" value. */
 function isValuePresentV35(v){
   if(v === null || v === undefined) return false;
   var t = (v + "").trim();
   if(!t) return false;
-  // If the value is the canonical sentinel, treat as PRESENT (explicit NA)
   if(t === NA_SENTINEL) return true;
-  // Otherwise reject dash/dot values
   if(t === "-" || t === "–" || t === "—" || t === "~") return false;
-  if(/^n\/?a$/i.test(t)) return false; // raw "N/A" is NOT canonical
+  if(/^n\/?a$/i.test(t)) return false;
   return true;
 }
 
@@ -961,24 +1079,39 @@ function validateRow(row, rawPdfText){
 
   HEADERS.forEach(function(h, i){
     var val = row[i];
-    // ★ v35: use the NA-aware check
     if(!isValuePresentV35(val)){
       warnFields.push(h);
       issues.push("Missing: " + h);
-    } else if (val === NA_SENTINEL){
-      // Present but marked NA — that's fine, no issue
     }
   });
 
   if(rawPdfText){
     var pdfNorm = normalizeForSearch(rawPdfText);
+
+    /* ★ v40: probe critical fields */
     CRITICAL_FIELDS.forEach(function(h){
       var idx = HEADERS.indexOf(h);
       if(idx < 0) return;
       var val = row[idx];
       if(!isValuePresentV35(val)) return;
-      if(val === NA_SENTINEL) return;  // skip — no real text to check
+      if(val === NA_SENTINEL) return;
       var probe = (val + "").split(/\s+/).slice(0, 5).join(" ");
+      var normProbe = normalizeForSearch(probe);
+      if(normProbe.length < 4) return;
+      if(pdfNorm.indexOf(normProbe) === -1){
+        issues.push("Not found in PDF text: " + h + " → \"" + probe + "\"");
+        if(warnFields.indexOf(h) === -1) warnFields.push(h);
+      }
+    });
+
+    /* ★ v40: probe product spec fields too */
+    PRODUCT_SPEC_FIELDS.forEach(function(h){
+      var idx = HEADERS.indexOf(h);
+      if(idx < 0) return;
+      var val = row[idx];
+      if(!isValuePresentV35(val)) return;
+      if(val === NA_SENTINEL) return;
+      var probe = (val + "").split(/\s+/).slice(0, 4).join(" ");
       var normProbe = normalizeForSearch(probe);
       if(normProbe.length < 4) return;
       if(pdfNorm.indexOf(normProbe) === -1){
@@ -1043,7 +1176,7 @@ function validateRow(row, rawPdfText){
 }
 
 /* ============================================================================
-   MAIN EXTRACT — v35
+   MAIN EXTRACT
    ============================================================================ */
 function extractFields(text, filename){
   var found = {};
@@ -1056,9 +1189,6 @@ function extractFields(text, filename){
   var buyerBlock = findSection(text, /Buyer\s*Details/i,
     [/Financial\s*Approval|Paying\s*Authority\s*Details|Seller\s*Details/i]);
   if(!buyerBlock) buyerBlock = text.split(/Financial\s*Approval|Paying\s*Authority\s*Details/i)[0] || text;
-
-  var payBlock = findSection(text, /Paying\s*Authority\s*Details/i,
-    [/Seller\s*Details|GST\s*\/\s*Tax|Product\s*Details|Delivery\s*Instructions/i]);
 
   var sellerBlock = findSection(text, /Seller\s*Details/i,
     [/GST\s*\/\s*Tax\s*invoice|Consignee|Delivery\s*Instructions|Product\s*Details|Paying\s*Authority/i]);
@@ -1075,7 +1205,6 @@ function extractFields(text, filename){
 
   set("Buyer Designation", readInlineValue(buyerBlock, /Designation\s*:\s*/i));
 
-  /* ★ v35: contact numbers — preserve NA sentinel */
   {
     var rawContact = readInlineValue(buyerBlock, /Contact\s*No\.?\s*:\s*/i);
     var vc = normalizeContactValue(rawContact);
@@ -1103,7 +1232,6 @@ function extractFields(text, filename){
     set("Seller Address", vsa);
   }
 
-  /* ★ v35: seller contact — preserve NA sentinel */
   {
     var rawSellerContact = readInlineValue(sellerBlock, /Contact\s*No\.?\s*:\s*/i);
     var vsc = normalizeContactValue(rawSellerContact);
@@ -1121,27 +1249,32 @@ function extractFields(text, filename){
   set("Unit Price", row.unit);
   set("Price (Inclusive of All Duties & Taxes) – INR", row.total);
 
+  set("Procurement Mode", extractProcurementMode(text));
+
   set("One actual sample PDF", filename);
+
+  var specs = extractProductSpecs(text);
+  PRODUCT_SPEC_FIELDS.forEach(function(k){
+    set(k, specs[k] || "");
+  });
 
   applyLearned(found);
   var finalRow = HEADERS.map(function(h){ return found[h] || ""; });
   return { row: finalRow, found: found, debug: {
     gstinLabels: labels,
     resolved: resolved,
-    tableRow: row
+    tableRow: row,
+    procurementMode: found["Procurement Mode"] || "",
+    productSpecs: specs
   }};
 }
 
-/* ★ v35: normalize a contact value — collapse NA-style inputs to the sentinel
-   Also handles trailing dash like "01951-350334-". */
 function normalizeContactValue(raw){
   if(raw === null || raw === undefined) return "";
   var t = (raw + "").trim();
   if(!t) return "";
-  // If it's just a sentinel → return sentinel
   var sentinel = detectNaSentinel(t);
   if(sentinel) return sentinel;
-  // Otherwise strip trailing dash and return
   return t.replace(/[-]+$/, "").trim();
 }
 
@@ -1149,9 +1282,10 @@ function yieldToUI(){
   return new Promise(function(resolve){ setTimeout(resolve, 0); });
 }
 
+/* ★ v40: widened hash window to 20000 chars */
 function simpleHash(s){
   var h = 0;
-  var n = Math.min(s.length, 4000);
+  var n = Math.min(s.length, 20000);
   for(var i=0;i<n;i++){
     h = ((h << 5) - h + s.charCodeAt(i)) | 0;
   }
@@ -1209,6 +1343,7 @@ extractBtn.addEventListener('click', async function(){
         res.found = res.found || {};
         res.found["One actual sample PDF"] = item.filename;
 
+        /* ★ v40: firstText widened to 20000 chars */
         await dbAdd(STORE_ROWS, {
           filename: item.filename,
           row: res.row,
@@ -1217,10 +1352,18 @@ extractBtn.addEventListener('click', async function(){
           skip: isDup,
           validation: validation,
           debug: res.debug,
-          firstText: text.slice(0, 800),
+          firstText: text.slice(0, 20000),
           textHash: simpleHash(text),
           extractedAt: Date.now()
         });
+
+        var specDebug = "";
+        if(res.debug.productSpecs){
+          specDebug = "\n\n===== PRODUCT SPECS =====\n" +
+            PRODUCT_SPEC_FIELDS.map(function(k){
+              return k + ": " + (res.debug.productSpecs[k] || "(blank)");
+            }).join("\n");
+        }
 
         debugBlocksEl.textContent =
           "===== GSTIN LABELS =====\n" +
@@ -1231,7 +1374,9 @@ extractBtn.addEventListener('click', async function(){
           "\n\n===== RESOLVED =====\n" +
           "Buyer GSTIN:  '" + res.debug.resolved.buyerGstin + "'\n" +
           "Seller GSTIN: '" + res.debug.resolved.sellerGstin + "'\n\n" +
-          "===== TABLE ROW =====\n" + JSON.stringify(res.debug.tableRow);
+          "===== TABLE ROW =====\n" + JSON.stringify(res.debug.tableRow) + "\n\n" +
+          "===== PROCUREMENT MODE =====\n" + (res.debug.procurementMode || "(blank)") +
+          specDebug;
 
         done++;
         if(isDup) log('⚠ Duplicate: ' + item.filename);
@@ -1296,7 +1441,7 @@ cancelBtn.addEventListener('click', function(){
 });
 
 /* ============================================================================
-   RENDER REVIEW
+   RENDER REVIEW — v40 with spec count badge
    ============================================================================ */
 async function renderReview(){
   var allRows = await getRowsCached();
@@ -1354,6 +1499,14 @@ async function renderReview(){
     var filled = Object.keys(pr.found || {}).filter(function(k){ return pr.found[k] && (pr.found[k]+"").trim(); }).length;
     var dupBadge = pr.isDuplicate ? '<span class="badge badge-dup">⚠ duplicate — will be skipped</span>' : '';
 
+    /* ★ v40: spec count badge */
+    var specFilled = PRODUCT_SPEC_FIELDS.filter(function(k){
+      return pr.found && pr.found[k] && (pr.found[k]+"").trim();
+    }).length;
+    var specBadge = '<span class="badge ' +
+      (specFilled === PRODUCT_SPEC_FIELDS.length ? 'badge-spec-ok' : 'badge-spec-miss') +
+      '">📐 ' + specFilled + '/' + PRODUCT_SPEC_FIELDS.length + ' specs</span>';
+
     var validation = pr.validation || { issues: [], badge: "ok", warnFields: [] };
     var validationBadgeHTML = "";
     if(validation.badge !== "ok"){
@@ -1373,7 +1526,8 @@ async function renderReview(){
     var errBadge = pr.error ? '<span class="badge badge-miss">❌ ' + escapeHtml(pr.error) + '</span>' : '';
 
     card.innerHTML = '<h4>📄 ' + escapeHtml(pr.filename) +
-      ' <span class="badge ' + (filled>=10?'badge-ok':'badge-miss') + '">' + filled + '/14 fields</span>' +
+      ' <span class="badge ' + (filled>=15?'badge-ok':'badge-miss') + '">' + filled + '/' + HEADERS.length + ' fields</span>' +
+      specBadge +
       dupBadge + errBadge +
       validationBadgeHTML +
       ' <label style="font-weight:400;font-size:12px;margin-left:auto;">' +
@@ -1384,6 +1538,14 @@ async function renderReview(){
     grid.className = 'grid';
 
     HEADERS.forEach(function(h,i){
+      if(h === "Product Type" && i > 0){
+        var sep = document.createElement('div');
+        sep.className = 'section-sep';
+        sep.style.gridColumn = "1 / -1";
+        sep.textContent = "📐 Product Specification";
+        grid.appendChild(sep);
+      }
+
       var lab = document.createElement('label');
       lab.textContent = h;
       if(validation.warnFields.indexOf(h) !== -1){
@@ -1418,7 +1580,19 @@ async function renderReview(){
         }
         if(oldBadge){ oldBadge.outerHTML = newVal || ''; }
         else if(newVal && h4){ h4.insertAdjacentHTML('beforeend', ' ' + newVal); }
-        var lbl = grid.children[i * 3];
+
+        // Recompute spec badge
+        var newSpecFilled = PRODUCT_SPEC_FIELDS.filter(function(k){
+          return pr.found && pr.found[k] && (pr.found[k]+"").trim();
+        }).length;
+        var oldSpecBadge = h4.querySelector('.badge-spec-ok, .badge-spec-miss');
+        if(oldSpecBadge){
+          oldSpecBadge.className = 'badge ' + (newSpecFilled === PRODUCT_SPEC_FIELDS.length ? 'badge-spec-ok' : 'badge-spec-miss');
+          oldSpecBadge.textContent = '📐 ' + newSpecFilled + '/' + PRODUCT_SPEC_FIELDS.length + ' specs';
+        }
+
+        var sepOffset = (HEADERS.indexOf("Product Type") >= 0 && i >= HEADERS.indexOf("Product Type")) ? 1 : 0;
+        var lbl = grid.children[i * 3 + sepOffset];
         if(lbl){
           lbl.className = v.warnFields.indexOf(h) !== -1 ? 'field-warn' : '';
           lbl.title = v.warnFields.indexOf(h) !== -1 ? 'This field has a validation issue' : '';
