@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>GeM PDF → Excel Extractor v41</title>
+<title>GeM PDF → Excel Extractor v42</title>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
 <style>
@@ -102,9 +102,9 @@
 </head>
 <body>
 
-<div class="banner">✅ v41 LOADED — v40 + Buyer Email ID + Seller Email ID columns (extraction, validation, UI, Excel export)</div>
+<div class="banner">✅ v42 LOADED — v41 + chunked batched extraction (no more ~200-file cap), Blob storage, cursor queue meta</div>
 
-<h1>GeM PDF → Excel Extractor <span class="tag">v41</span></h1>
+<h1>GeM PDF → Excel Extractor <span class="tag">v42</span></h1>
 <div class="sub">Extract GeM contract PDFs → append to master Excel · IndexedDB queue · resumable · skips duplicates · learns seller layouts</div>
 
 <div class="err" id="errBox"></div>
@@ -126,7 +126,7 @@
   <h3>Step 2 — Add GeM contract PDFs (in chunks — queue persists)</h3>
   <input type="file" id="pdfFiles" accept="application/pdf,application/x-pdf,.pdf" multiple />
   <div style="font-size:11px;color:#666;margin-top:6px;">
-    Tip: You can add files in multiple batches (e.g. 500 at a time). Queue survives refresh.
+    Tip: You can add thousands of files. Queue survives refresh. Extraction is batched so RAM stays bounded.
   </div>
   <div class="queue" id="queueList" style="margin-top:8px;">No files queued.</div>
   <div class="stats-row">
@@ -254,6 +254,8 @@ var DB_VERSION = 1;
 var STORE_QUEUE = "queue";
 var STORE_ROWS  = "rows";
 var REVIEW_PAGE_SIZE = 20;
+var EXTRACT_BATCH = 40;
+var ADD_YIELD_EVERY = 25;
 
 var NA_SENTINEL = "NA";
 
@@ -385,6 +387,38 @@ function dbGetAll(store){
     });
   });
 }
+function dbGetBatch(store, limit, afterKey){
+  return openDB().then(function(db){
+    return new Promise(function(resolve, reject){
+      var tx = db.transaction(store, "readonly");
+      var os = tx.objectStore(store);
+      var range = afterKey != null ? IDBKeyRange.lowerBound(afterKey, true) : null;
+      var req = range ? os.getAll(range, limit) : os.getAll(null, limit);
+      req.onsuccess = function(){ resolve(req.result || []); };
+      req.onerror  = function(){ reject(req.error); };
+    });
+  });
+}
+async function getQueueMeta(){
+  return openDB().then(function(db){
+    return new Promise(function(resolve, reject){
+      var out = [];
+      var tx = db.transaction(STORE_QUEUE, "readonly");
+      var req = tx.objectStore(STORE_QUEUE).openCursor();
+      req.onsuccess = function(e){
+        var cur = e.target.result;
+        if(cur){
+          var v = cur.value || {};
+          out.push({ id: v.id, filename: v.filename, size: v.size });
+          cur.continue();
+        } else {
+          resolve(out);
+        }
+      };
+      req.onerror = function(){ reject(req.error); };
+    });
+  });
+}
 function dbGet(store, id){
   return openDB().then(function(db){
     return new Promise(function(resolve, reject){
@@ -509,15 +543,21 @@ pdfInput.addEventListener('change', async function(e){
     var f = files[i];
     try{
       var buf = await f.arrayBuffer();
+      var blob = new Blob([buf], {type: 'application/pdf'});
+      buf = null;
       await dbAdd(STORE_QUEUE, {
         filename: f.name,
         size: f.size,
-        buffer: buf,
+        buffer: blob,
         addedAt: Date.now()
       });
       added++;
     }catch(err){
       log('ERROR queueing ' + f.name + ': ' + err.message);
+    }
+    if((i+1) % ADD_YIELD_EVERY === 0){
+      await yieldToUI();
+      log('Queued ' + added + ' / ' + files.length + '…');
     }
   }
   pdfInput.value = "";
@@ -526,32 +566,32 @@ pdfInput.addEventListener('change', async function(e){
 });
 
 async function refreshQueueView(){
-  var queued = await dbGetAll(STORE_QUEUE);
+  var queuedMeta = await getQueueMeta();
   var extracted = await getRowsCached();
-  jobStats.queued = queued.length;
+  jobStats.queued = queuedMeta.length;
   jobStats.extracted = extracted.length;
-  statQueued.textContent = queued.length;
+  statQueued.textContent = queuedMeta.length;
   statExtracted.textContent = extracted.length;
   statSkipped.textContent = extracted.filter(function(r){ return r.skip; }).length;
   statErrors.textContent = extracted.filter(function(r){ return r.error; }).length;
 
-  extractBtn.textContent = queued.length > 0
-    ? "1. Extract All Queued (" + queued.length + ")"
+  extractBtn.textContent = queuedMeta.length > 0
+    ? "1. Extract All Queued (" + queuedMeta.length + ")"
     : "1. Extract All Queued";
 
-  if(queued.length === 0 && extracted.length === 0){
+  if(queuedMeta.length === 0 && extracted.length === 0){
     queueList.textContent = "No files queued.";
     await renderReview();
     return;
   }
   var html = '';
-  if(queued.length > 0){
-    html += '<b>' + queued.length + ' file(s) waiting for extraction:</b><br/>';
-    var show = queued.slice(0, 50);
+  if(queuedMeta.length > 0){
+    html += '<b>' + queuedMeta.length + ' file(s) waiting for extraction:</b><br/>';
+    var show = queuedMeta.slice(0, 50);
     show.forEach(function(q, i){
-      html += (i+1) + '. ' + escapeHtml(q.filename) + ' <span class="badge badge-ok">' + Math.round(q.size/1024) + ' KB</span><br/>';
+      html += (i+1) + '. ' + escapeHtml(q.filename) + ' <span class="badge badge-ok">' + Math.round((q.size||0)/1024) + ' KB</span><br/>';
     });
-    if(queued.length > 50) html += '<i>… and ' + (queued.length - 50) + ' more</i><br/>';
+    if(queuedMeta.length > 50) html += '<i>… and ' + (queuedMeta.length - 50) + ' more</i><br/>';
   }
   if(extracted.length > 0){
     html += '<br/><b>' + extracted.length + ' row(s) extracted. Review below.</b>';
@@ -563,9 +603,15 @@ async function refreshQueueView(){
 /* ============================================================================
    PDF TEXT
    ============================================================================ */
-async function readPdfTextFromBuffer(buffer){
+async function readPdfTextFromBuffer(bufferOrBlob){
   if(!window.pdfjsLib) throw new Error("PDF library not loaded.");
-  var pdf = await pdfjsLib.getDocument({data: buffer}).promise;
+  var data;
+  if(bufferOrBlob instanceof Blob){
+    data = await bufferOrBlob.arrayBuffer();
+  } else {
+    data = bufferOrBlob;
+  }
+  var pdf = await pdfjsLib.getDocument({data: data}).promise;
   var out = "";
   for(var p=1;p<=pdf.numPages;p++){
     var page = await pdf.getPage(p);
@@ -580,6 +626,7 @@ async function readPdfTextFromBuffer(buffer){
     out += "\n";
   }
   try { pdf.destroy(); } catch(e){}
+  data = null;
   return out;
 }
 
@@ -696,7 +743,6 @@ function normalizeEmailValue(raw){
   return t.replace(/^[:\-–—~\s]+/, "").replace(/[-]+$/, "").trim();
 }
 
-/* More robust email extractor for blocks: same-line first, then next 2 lines */
 function readEmailValue(block){
   if(!block) return "";
   var m = block.match(/E-?mail\s*(?:ID)?\s*:?\s*/i);
@@ -1175,7 +1221,6 @@ function validateRow(row, rawPdfText){
     if(warnFields.indexOf("Seller GSTIN") === -1) warnFields.push("Seller GSTIN");
   }
 
-  /* Email format validation */
   var EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
   var bei = HEADERS.indexOf("Buyer Email ID");
   if(isValuePresentV35(row[bei]) && row[bei] !== NA_SENTINEL && !EMAIL_RE.test(row[bei])){
@@ -1263,7 +1308,6 @@ function extractFields(text, filename){
     set("Buyer Contact No", vc);
   }
 
-  /* Buyer Email ID */
   {
     var vbe = normalizeEmailValue(readEmailValue(buyerBlock));
     if(!vbe || vbe === NA_SENTINEL){
@@ -1304,7 +1348,6 @@ function extractFields(text, filename){
     set("Seller Contact No", vsc);
   }
 
-  /* Seller Email ID */
   {
     var vse = normalizeEmailValue(readEmailValue(sellerBlock));
     if(!vse || vse === NA_SENTINEL){
@@ -1345,7 +1388,6 @@ function yieldToUI(){
   return new Promise(function(resolve){ setTimeout(resolve, 0); });
 }
 
-/* ★ widened hash window to 20000 chars */
 function simpleHash(s){
   var h = 0;
   var n = Math.min(s.length, 20000);
@@ -1356,7 +1398,7 @@ function simpleHash(s){
 }
 
 /* ============================================================================
-   EXTRACT ALL
+   EXTRACT ALL — CHUNKED / BATCHED
    ============================================================================ */
 extractBtn.addEventListener('click', async function(){
   if(isExtracting) return;
@@ -1374,117 +1416,100 @@ extractBtn.addEventListener('click', async function(){
     }
     rebuildKnownFilenames();
 
-    var queued = await dbGetAll(STORE_QUEUE);
-    if(queued.length === 0){
+    var totalQueued = await dbCount(STORE_QUEUE);
+    if(totalQueued === 0){
       log('Queue is empty. Add PDFs first.');
       return;
     }
 
-    log('Starting extraction of ' + queued.length + ' file(s)…');
+    log('Starting chunked extraction of ' + totalQueued + ' file(s) (batch=' + EXTRACT_BATCH + ')…');
     statusTag.textContent = "Extracting…";
 
     var startTime = Date.now();
     var done = 0;
     var errors = 0;
+    var lastKey = null;
+    var processed = 0;
 
-    for(var i=0;i<queued.length;i++){
-      if(cancelRequested){
-        log('⏹ Cancelled at ' + done + ' / ' + queued.length);
-        break;
-      }
-      var item = queued[i];
-      progCurrent.textContent = item.filename;
+    while(!cancelRequested){
+      var batch = await dbGetBatch(STORE_QUEUE, EXTRACT_BATCH, lastKey);
+      if(batch.length === 0) break;
 
-      try{
-        var text = await readPdfTextFromBuffer(item.buffer);
-        rawTextEl.textContent = text.slice(0, 20000);
+      for(var i=0;i<batch.length;i++){
+        if(cancelRequested) break;
 
-        var res = extractFields(text, item.filename);
-        var isDup = knownFilenames.has(item.filename.toLowerCase());
+        var item = batch[i];
+        progCurrent.textContent = item.filename;
 
-        var validation = validateRow(res.row, text);
-        res.found = res.found || {};
-        res.found["One actual sample PDF"] = item.filename;
+        try{
+          var text = await readPdfTextFromBuffer(item.buffer);
+          rawTextEl.textContent = text.slice(0, 20000);
 
-        /* firstText widened to 20000 chars */
-        await dbAdd(STORE_ROWS, {
-          filename: item.filename,
-          row: res.row,
-          found: res.found,
-          isDuplicate: isDup,
-          skip: isDup,
-          validation: validation,
-          debug: res.debug,
-          firstText: text.slice(0, 20000),
-          textHash: simpleHash(text),
-          extractedAt: Date.now()
-        });
+          var res = extractFields(text, item.filename);
+          var isDup = knownFilenames.has(item.filename.toLowerCase());
 
-        var specDebug = "";
-        if(res.debug.productSpecs){
-          specDebug = "\n\n===== PRODUCT SPECS =====\n" +
-            PRODUCT_SPEC_FIELDS.map(function(k){
-              return k + ": " + (res.debug.productSpecs[k] || "(blank)");
-            }).join("\n");
+          var validation = validateRow(res.row, text);
+          res.found = res.found || {};
+          res.found["One actual sample PDF"] = item.filename;
+
+          await dbAdd(STORE_ROWS, {
+            filename: item.filename,
+            row: res.row,
+            found: res.found,
+            isDuplicate: isDup,
+            skip: isDup,
+            validation: validation,
+            firstText: text.slice(0, 20000),
+            textHash: simpleHash(text),
+            extractedAt: Date.now()
+          });
+
+          done++;
+          if(isDup) log('⚠ Duplicate: ' + item.filename);
+        }catch(err){
+          errors++;
+          await dbAdd(STORE_ROWS, {
+            filename: item.filename,
+            row: HEADERS.map(function(){ return ""; }),
+            found: {},
+            isDuplicate: false,
+            skip: true,
+            error: err.message,
+            validation: { issues: ["Extraction error: " + err.message], badge: "bad", warnFields: HEADERS.slice() },
+            extractedAt: Date.now()
+          });
+          log('ERROR ' + item.filename + ': ' + err.message);
         }
 
-        debugBlocksEl.textContent =
-          "===== GSTIN LABELS =====\n" +
-          (res.debug.gstinLabels || []).map(function(l,idx){
-            var sentinel = l.naMarker ? " [NA]" : "";
-            return (idx+1) + ". [" + l.section + "] value=[" + (l.value || "(blank)") + "]" + sentinel;
-          }).join("\n") +
-          "\n\n===== RESOLVED =====\n" +
-          "Buyer GSTIN:  '" + res.debug.resolved.buyerGstin + "'\n" +
-          "Seller GSTIN: '" + res.debug.resolved.sellerGstin + "'\n\n" +
-          "===== TABLE ROW =====\n" + JSON.stringify(res.debug.tableRow) + "\n\n" +
-          "===== PROCUREMENT MODE =====\n" + (res.debug.procurementMode || "(blank)") +
-          specDebug;
+        await dbDelete(STORE_QUEUE, item.id);
+        lastKey = item.id;
+        processed++;
 
-        done++;
-        if(isDup) log('⚠ Duplicate: ' + item.filename);
-      }catch(err){
-        errors++;
-        await dbAdd(STORE_ROWS, {
-          filename: item.filename,
-          row: HEADERS.map(function(){ return ""; }),
-          found: {},
-          isDuplicate: false,
-          skip: true,
-          error: err.message,
-          validation: { issues: ["Extraction error: " + err.message], badge: "bad", warnFields: HEADERS.slice() },
-          extractedAt: Date.now()
-        });
-        log('ERROR ' + item.filename + ': ' + err.message);
+        var pct = Math.round((processed / totalQueued) * 100);
+        progressBar.style.width = pct + '%';
+        progressText.textContent = processed + ' / ' + totalQueued + ' (' + pct + '%)';
+        var elapsed = (Date.now() - startTime) / 1000;
+        var rate = elapsed > 0 ? (processed / elapsed) : 0;
+        progRate.textContent = rate.toFixed(2) + ' /s';
+        var remaining = totalQueued - processed;
+        if(rate > 0){
+          var eta = remaining / rate;
+          progEta.textContent = eta > 60 ? Math.round(eta/60) + ' min' : Math.round(eta) + ' s';
+        }
+
+        if(processed % 10 === 0){
+          invalidateRowCache();
+          await yieldToUI();
+        }
       }
 
-      await dbDelete(STORE_QUEUE, item.id);
-
-      var pct = Math.round(((i+1) / queued.length) * 100);
-      progressBar.style.width = pct + '%';
-      progressText.textContent = (i+1) + ' / ' + queued.length + ' (' + pct + '%)';
-      var elapsed = (Date.now() - startTime) / 1000;
-      var rate = elapsed > 0 ? ((i+1) / elapsed) : 0;
-      progRate.textContent = rate.toFixed(2) + ' /s';
-      var remaining = queued.length - (i+1);
-      if(rate > 0){
-        var eta = remaining / rate;
-        progEta.textContent = eta > 60 ? Math.round(eta/60) + ' min' : Math.round(eta) + ' s';
-      }
-
+      batch = null;
       await yieldToUI();
-      invalidateRowCache();
-
-      if((i+1) % 10 === 0){
-        jobStats.extracted = await dbCount(STORE_ROWS);
-        statExtracted.textContent = jobStats.extracted;
-        statQueued.textContent = queued.length - (i+1);
-      }
     }
 
     statusTag.textContent = cancelRequested ? "Cancelled" : "Review pending";
     confirmBtn.disabled = false;
-    log('Done. ' + done + ' extracted, ' + errors + ' errors.');
+    log('Done. ' + done + ' extracted, ' + errors + ' errors, ' + (totalQueued - processed) + ' left in queue.');
   } catch(fatalErr){
     log('FATAL: ' + fatalErr.message);
     var box = document.getElementById('errBox');
@@ -1494,6 +1519,7 @@ extractBtn.addEventListener('click', async function(){
     extractBtn.disabled = false;
     cancelBtn.disabled = true;
     currentPage = 1;
+    invalidateRowCache();
     await refreshQueueView();
   }
 });
