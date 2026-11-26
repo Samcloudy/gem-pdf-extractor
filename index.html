@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>GeM PDF → Excel Extractor v40</title>
+<title>GeM PDF → Excel Extractor v41</title>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
 <style>
@@ -102,9 +102,9 @@
 </head>
 <body>
 
-<div class="banner">✅ v40 LOADED — same as v39 + wider hash window + spec-presence validation + spec count badge</div>
+<div class="banner">✅ v41 LOADED — v40 + Buyer Email ID + Seller Email ID columns (extraction, validation, UI, Excel export)</div>
 
-<h1>GeM PDF → Excel Extractor <span class="tag">v40</span></h1>
+<h1>GeM PDF → Excel Extractor <span class="tag">v41</span></h1>
 <div class="sub">Extract GeM contract PDFs → append to master Excel · IndexedDB queue · resumable · skips duplicates · learns seller layouts</div>
 
 <div class="err" id="errBox"></div>
@@ -211,9 +211,11 @@ var HEADERS = [
   "Buyer Contact No",
   "Buyer Designation",
   "Buyer Address",
+  "Buyer Email ID",
   "Seller Company Name",
   "Seller Address",
   "Seller Contact No",
+  "Seller Email ID",
   "Seller GSTIN",
   "Product Name",
   "Ordered Quantity",
@@ -605,7 +607,7 @@ function findSection(text, startRegex, endRegexes){
   }
   return text.slice(start, end);
 }
-var LABEL_STOP = /^(Designation|Contact\s*No|Email\s*ID|GSTIN|Address|पद|पता|संपर्क|ईमेल|जीएसटीआईएन|MSME|एमएसएमई|Role\s*:|Payment\s*Mode|GeM\s*Seller\s*ID|Company\s*Name|Financial|IFD|Product\s*Details|Consignee|Terms|Note|ePBG|Product\s*Name|Brand|Model|HSN|Country|Category|Selling|Catalogue|Ordered|Unit\s*Price|Total\s*Order|Organisation|Type\s*:|Ministry|Department|Office\s*Zone|State\s*Government)/i;
+var LABEL_STOP = /^(Designation|Contact\s*No|Email\s*ID|Email|E-?mail|GSTIN|Address|पद|पता|संपर्क|ईमेल|जीएसटीआईएन|MSME|एमएसएमई|Role\s*:|Payment\s*Mode|GeM\s*Seller\s*ID|Company\s*Name|Financial|IFD|Product\s*Details|Consignee|Terms|Note|ePBG|Product\s*Name|Brand|Model|HSN|Country|Category|Selling|Catalogue|Ordered|Unit\s*Price|Total\s*Order|Organisation|Type\s*:|Ministry|Department|Office\s*Zone|State\s*Government)/i;
 
 function isJunkLine(l){
   var s = (l||"").trim();
@@ -671,6 +673,43 @@ function detectNaSentinel(rawValue){
   if(/^nil$/i.test(t)) return NA_SENTINEL;
   if(/^none$/i.test(t)) return NA_SENTINEL;
   if(/^not\s+applicable$/i.test(t)) return NA_SENTINEL;
+  return "";
+}
+
+function normalizeContactValue(raw){
+  if(raw === null || raw === undefined) return "";
+  var t = (raw + "").trim();
+  if(!t) return "";
+  var sentinel = detectNaSentinel(t);
+  if(sentinel) return sentinel;
+  return t.replace(/[-]+$/, "").trim();
+}
+
+function normalizeEmailValue(raw){
+  if(raw === null || raw === undefined) return "";
+  var t = (raw + "").trim();
+  if(!t) return "";
+  var sentinel = detectNaSentinel(t);
+  if(sentinel) return sentinel;
+  var m = t.match(/[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}/);
+  if(m) return m[0];
+  return t.replace(/^[:\-–—~\s]+/, "").replace(/[-]+$/, "").trim();
+}
+
+/* More robust email extractor for blocks: same-line first, then next 2 lines */
+function readEmailValue(block){
+  if(!block) return "";
+  var m = block.match(/E-?mail\s*(?:ID)?\s*:?\s*/i);
+  if(!m) return "";
+  var tail = block.slice(m.index + m[0].length);
+  var firstLine = tail.split(/\r?\n/)[0].trim();
+  var em = firstLine.match(/[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}/);
+  if(em) return em[0];
+  var lines = tail.split(/\r?\n/);
+  for(var i=1;i<Math.min(lines.length,3);i++){
+    var m2 = (lines[i]||"").match(/[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}/);
+    if(m2) return m2[0];
+  }
   return "";
 }
 
@@ -1055,6 +1094,7 @@ function extractTableRow(text){
 var CRITICAL_FIELDS = [
   "Generated Date", "Buyer GSTIN", "Seller GSTIN",
   "Buyer Address", "Seller Company Name",
+  "Buyer Email ID", "Seller Email ID",
   "Product Name", "Ordered Quantity", "Unit Price",
   "Price (Inclusive of All Duties & Taxes) – INR"
 ];
@@ -1088,7 +1128,6 @@ function validateRow(row, rawPdfText){
   if(rawPdfText){
     var pdfNorm = normalizeForSearch(rawPdfText);
 
-    /* ★ v40: probe critical fields */
     CRITICAL_FIELDS.forEach(function(h){
       var idx = HEADERS.indexOf(h);
       if(idx < 0) return;
@@ -1104,7 +1143,6 @@ function validateRow(row, rawPdfText){
       }
     });
 
-    /* ★ v40: probe product spec fields too */
     PRODUCT_SPEC_FIELDS.forEach(function(h){
       var idx = HEADERS.indexOf(h);
       if(idx < 0) return;
@@ -1136,6 +1174,20 @@ function validateRow(row, rawPdfText){
     issues.push("Invalid GSTIN format: Seller GSTIN → " + row[sgi]);
     if(warnFields.indexOf("Seller GSTIN") === -1) warnFields.push("Seller GSTIN");
   }
+
+  /* Email format validation */
+  var EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+  var bei = HEADERS.indexOf("Buyer Email ID");
+  if(isValuePresentV35(row[bei]) && row[bei] !== NA_SENTINEL && !EMAIL_RE.test(row[bei])){
+    issues.push("Invalid email format: Buyer Email ID → " + row[bei]);
+    if(warnFields.indexOf("Buyer Email ID") === -1) warnFields.push("Buyer Email ID");
+  }
+  var sei = HEADERS.indexOf("Seller Email ID");
+  if(isValuePresentV35(row[sei]) && row[sei] !== NA_SENTINEL && !EMAIL_RE.test(row[sei])){
+    issues.push("Invalid email format: Seller Email ID → " + row[sei]);
+    if(warnFields.indexOf("Seller Email ID") === -1) warnFields.push("Seller Email ID");
+  }
+
   var qi = HEADERS.indexOf("Ordered Quantity");
   if(isValuePresentV35(row[qi]) && row[qi] !== NA_SENTINEL && !/\d+\s*packet/i.test(row[qi])){
     issues.push("Invalid format: Ordered Quantity → " + row[qi]);
@@ -1211,6 +1263,16 @@ function extractFields(text, filename){
     set("Buyer Contact No", vc);
   }
 
+  /* Buyer Email ID */
+  {
+    var vbe = normalizeEmailValue(readEmailValue(buyerBlock));
+    if(!vbe || vbe === NA_SENTINEL){
+      var bem = buyerBlock.match(/[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}/);
+      if(bem) vbe = bem[0];
+    }
+    set("Buyer Email ID", vbe);
+  }
+
   set("Buyer Address", extractBuyerAddress(text, resolved.buyerGstin));
 
   {
@@ -1242,6 +1304,16 @@ function extractFields(text, filename){
     set("Seller Contact No", vsc);
   }
 
+  /* Seller Email ID */
+  {
+    var vse = normalizeEmailValue(readEmailValue(sellerBlock));
+    if(!vse || vse === NA_SENTINEL){
+      var sem = sellerBlock.match(/[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}/);
+      if(sem) vse = sem[0];
+    }
+    set("Seller Email ID", vse);
+  }
+
   set("Product Name", extractProductName(text));
 
   var row = extractTableRow(text);
@@ -1269,20 +1341,11 @@ function extractFields(text, filename){
   }};
 }
 
-function normalizeContactValue(raw){
-  if(raw === null || raw === undefined) return "";
-  var t = (raw + "").trim();
-  if(!t) return "";
-  var sentinel = detectNaSentinel(t);
-  if(sentinel) return sentinel;
-  return t.replace(/[-]+$/, "").trim();
-}
-
 function yieldToUI(){
   return new Promise(function(resolve){ setTimeout(resolve, 0); });
 }
 
-/* ★ v40: widened hash window to 20000 chars */
+/* ★ widened hash window to 20000 chars */
 function simpleHash(s){
   var h = 0;
   var n = Math.min(s.length, 20000);
@@ -1343,7 +1406,7 @@ extractBtn.addEventListener('click', async function(){
         res.found = res.found || {};
         res.found["One actual sample PDF"] = item.filename;
 
-        /* ★ v40: firstText widened to 20000 chars */
+        /* firstText widened to 20000 chars */
         await dbAdd(STORE_ROWS, {
           filename: item.filename,
           row: res.row,
@@ -1441,7 +1504,7 @@ cancelBtn.addEventListener('click', function(){
 });
 
 /* ============================================================================
-   RENDER REVIEW — v40 with spec count badge
+   RENDER REVIEW
    ============================================================================ */
 async function renderReview(){
   var allRows = await getRowsCached();
@@ -1499,7 +1562,6 @@ async function renderReview(){
     var filled = Object.keys(pr.found || {}).filter(function(k){ return pr.found[k] && (pr.found[k]+"").trim(); }).length;
     var dupBadge = pr.isDuplicate ? '<span class="badge badge-dup">⚠ duplicate — will be skipped</span>' : '';
 
-    /* ★ v40: spec count badge */
     var specFilled = PRODUCT_SPEC_FIELDS.filter(function(k){
       return pr.found && pr.found[k] && (pr.found[k]+"").trim();
     }).length;
@@ -1581,7 +1643,6 @@ async function renderReview(){
         if(oldBadge){ oldBadge.outerHTML = newVal || ''; }
         else if(newVal && h4){ h4.insertAdjacentHTML('beforeend', ' ' + newVal); }
 
-        // Recompute spec badge
         var newSpecFilled = PRODUCT_SPEC_FIELDS.filter(function(k){
           return pr.found && pr.found[k] && (pr.found[k]+"").trim();
         }).length;
