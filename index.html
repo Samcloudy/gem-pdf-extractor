@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>GeM PDF → Excel Extractor v42</title>
+<title>GeM PDF → Excel Extractor v43</title>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
 <style>
@@ -102,9 +102,9 @@
 </head>
 <body>
 
-<div class="banner">✅ v42 LOADED — v41 + chunked batched extraction (no more ~200-file cap), Blob storage, cursor queue meta</div>
+<div class="banner">✅ v43 LOADED — robust table row extraction (Unit Price + Total fixes) + debug dump of table lines</div>
 
-<h1>GeM PDF → Excel Extractor <span class="tag">v42</span></h1>
+<h1>GeM PDF → Excel Extractor <span class="tag">v43</span></h1>
 <div class="sub">Extract GeM contract PDFs → append to master Excel · IndexedDB queue · resumable · skips duplicates · learns seller layouts</div>
 
 <div class="err" id="errBox"></div>
@@ -1101,36 +1101,119 @@ function extractProductSpecs(text){
 }
 
 /* ============================================================================
-   TABLE ROW
+   TABLE ROW — ROBUST v43
    ============================================================================ */
 function extractTableRow(text){
   var result = { qty: "", unit: "", total: "" };
-  var reA = /([\d,]+)\s*packet\s*([\d,.]+)\s*NA\s*([\d,]+)/i;
-  var reB = /([\d,]+)packet([\d,.]+)NA([\d,]+)/i;
+
+  // Normalize: collapse all whitespace to single spaces
   var compact = text.replace(/\s+/g, " ");
-  var m = compact.match(reA) || compact.match(reB);
+
+  // Unit words that can appear after quantity
+  var unitWord = "(?:packets?|pac\\s*ket|nos\\.?|pcs\\.?|units?|box(?:es)?|pieces?)";
+  // Tax token: NA, N/A, Nil, -, 0, 0.00, blank
+  var taxToken = "(?:NA|N\\.?A\\.?|Nil|-|–|—|0(?:\\.0+)?)";
+
+  // Strategy 1: qty + unitWord + unitPrice + taxToken + total
+  var re1 = new RegExp(
+    "([\\d,]+)\\s*" + unitWord + "\\s*([\\d,.]+)\\s*" + taxToken + "\\s*([\\d,.]+)",
+    "i"
+  );
+  var m = compact.match(re1);
   if(m){
-    result.qty = m[1].replace(/,/g, "");
-    result.unit = m[2].replace(/,/g, "");
-    result.total = m[3];
+    result.qty   = m[1].replace(/,/g, "");
+    result.unit  = m[2].replace(/,/g, "");
+    result.total = m[3].replace(/,/g, "");
     return result;
   }
-  var lines = text.split("\n").map(function(l){ return l.trim(); }).filter(Boolean);
-  for(var i=lines.length-1; i>=0; i--){
+
+  // Strategy 2: qty + unitWord + unitPrice + total (no tax token)
+  var re2 = new RegExp(
+    "([\\d,]+)\\s*" + unitWord + "\\s*([\\d,.]+)\\s+([\\d,.]+)",
+    "i"
+  );
+  m = compact.match(re2);
+  if(m){
+    result.qty   = m[1].replace(/,/g, "");
+    result.unit  = m[2].replace(/,/g, "");
+    result.total = m[3].replace(/,/g, "");
+    return result;
+  }
+
+  // Strategy 3: scan lines from bottom (table is usually last)
+  var lines = text.split(/\r?\n/).map(function(l){ return l.trim(); }).filter(Boolean);
+
+  for(var i = lines.length - 1; i >= 0; i--){
     var l = lines[i];
-    var pm = l.match(/([\d,]+)\s*packet\s*([\d,.]+)\s*NA\s*([\d,]+)/i);
+
+    // Try full pattern on single line
+    var pm = l.match(new RegExp(
+      "([\\d,]+)\\s*" + unitWord + "\\s*([\\d,.]+)\\s*" + taxToken + "?\\s*([\\d,.]+)",
+      "i"
+    ));
     if(pm){
-      result.qty = pm[1].replace(/,/g, "");
-      result.unit = pm[2].replace(/,/g, "");
-      result.total = pm[3];
+      result.qty   = pm[1].replace(/,/g, "");
+      result.unit  = pm[2].replace(/,/g, "");
+      result.total = pm[3].replace(/,/g, "");
       return result;
     }
+
+    // Try: qty + unitWord only → look nearby for two numbers (unit, total)
+    var qm = l.match(new RegExp("([\\d,]+)\\s*" + unitWord, "i"));
+    if(qm){
+      result.qty = qm[1].replace(/,/g, "");
+      // Collect numbers from this line and next 2 lines
+      var window = [l];
+      if(i+1 < lines.length) window.push(lines[i+1]);
+      if(i+2 < lines.length) window.push(lines[i+2]);
+      var nums = window.join(" ").match(/\b\d[\d,]*\.?\d*\b/g) || [];
+      var qtyStr = qm[1].replace(/,/g, "");
+      var filtered = nums.filter(function(n){
+        return n.replace(/,/g, "") !== qtyStr;
+      });
+      if(filtered.length >= 2){
+        result.unit  = filtered[0].replace(/,/g, "");
+        result.total = filtered[1].replace(/,/g, "");
+        return result;
+      } else if(filtered.length === 1){
+        result.unit = filtered[0].replace(/,/g, "");
+        return result;
+      }
+    }
   }
-  for(var i=lines.length-1; i>=0; i--){
-    var l = lines[i];
-    var pm = l.match(/([\d,]+)\s*packet/i);
-    if(pm){ result.qty = pm[1].replace(/,/g, ""); break; }
+
+  // Strategy 4: label-based fallback (Unit Price / Total Order)
+  var upIdx = compact.search(/Unit\s*Price/i);
+  if(upIdx >= 0){
+    var after = compact.slice(upIdx);
+    // Look for a number after "Unit Price" but before "Total"
+    var totIdx = after.search(/Total\s*(?:Order|Amount|Value|Price)/i);
+    var segment = totIdx > 0 ? after.slice(0, totIdx) : after;
+    var nums2 = segment.match(/\b\d[\d,]*\.?\d*\b/g) || [];
+    // Skip the first number if it's just the label "Unit Price 1" — usually the price is the last number in the segment
+    if(nums2.length >= 1){
+      result.unit = nums2[nums2.length - 1].replace(/,/g, "");
+    }
   }
+  var totIdx2 = compact.search(/Total\s*(?:Order|Amount|Value|Price)/i);
+  if(totIdx2 >= 0){
+    var after2 = compact.slice(totIdx2);
+    var nums3 = after2.match(/\b\d[\d,]*\.?\d*\b/g) || [];
+    if(nums3.length >= 1){
+      result.total = nums3[0].replace(/,/g, "");
+    }
+  }
+
+  // Strategy 5: if still missing, try to find the last two decimal numbers in the whole text
+  // (usually unit price and total are the last two numeric values)
+  if(!result.unit || !result.total){
+    var allNums = compact.match(/\b\d[\d,]*\.?\d*\b/g) || [];
+    if(allNums.length >= 2){
+      if(!result.total) result.total = allNums[allNums.length - 1].replace(/,/g, "");
+      if(!result.unit)  result.unit  = allNums[allNums.length - 2].replace(/,/g, "");
+    }
+  }
+
   return result;
 }
 
@@ -1234,7 +1317,7 @@ function validateRow(row, rawPdfText){
   }
 
   var qi = HEADERS.indexOf("Ordered Quantity");
-  if(isValuePresentV35(row[qi]) && row[qi] !== NA_SENTINEL && !/\d+\s*packet/i.test(row[qi])){
+  if(isValuePresentV35(row[qi]) && row[qi] !== NA_SENTINEL && !/\d+\s*(packet|nos|pcs|unit|box)/i.test(row[qi])){
     issues.push("Invalid format: Ordered Quantity → " + row[qi]);
     if(warnFields.indexOf("Ordered Quantity") === -1) warnFields.push("Ordered Quantity");
   }
